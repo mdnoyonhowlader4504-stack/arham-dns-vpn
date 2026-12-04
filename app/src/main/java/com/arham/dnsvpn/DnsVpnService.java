@@ -10,12 +10,10 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 
-public class DnsVpnService extends VpnService implements Runnable {
-    private ParcelFileDescriptor vpnInterface = null;
-    private Thread thread = null;
-    private String primaryDns = "94.140.14.14";
-    private String secondaryDns = "94.140.15.15";
-    private volatile boolean running = false;
+public class DnsVpnService extends VpnService {
+    private ParcelFileDescriptor vpnInterface;
+    private Thread vpnThread;
+    private volatile boolean isRunning = false;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -23,130 +21,134 @@ public class DnsVpnService extends VpnService implements Runnable {
             stopVpn();
             return START_NOT_STICKY;
         }
-        if (intent != null) {
-            primaryDns = intent.getStringExtra("PRIMARY_DNS");
-            secondaryDns = intent.getStringExtra("SECONDARY_DNS");
-        }
-        if (thread != null) thread.interrupt();
-        thread = new Thread(this, "DnsVpnThread");
-        thread.start();
+
+        String dns1 = intent != null ? intent.getStringExtra("DNS1") : "94.140.14.14";
+        String dns2 = intent != null ? intent.getStringExtra("DNS2") : "94.140.15.15";
+        if (dns1 == null || dns1.isEmpty()) dns1 = "94.140.14.14";
+        if (dns2 == null || dns2.isEmpty()) dns2 = "94.140.15.15";
+
+        startVpn(dns1, dns2);
         return START_STICKY;
     }
 
-    @Override
-    public void run() {
+    private void startVpn(final String primaryDns, final String secondaryDns) {
+        stopVpn();
         try {
             Builder builder = new Builder();
-            builder.setSession("ARHAM DNS Guard")
-                   .addAddress("10.0.0.2", 32)
-                   .addDnsServer(primaryDns)
-                   .addDnsServer(secondaryDns)
-                   .addRoute(primaryDns, 32)
-                   .addRoute(secondaryDns, 32)
-                   .setBlocking(true);
+            builder.setSession("ARHAM DNS Guard");
+            builder.addAddress("10.0.0.2", 32);
+            builder.addDnsServer(primaryDns);
+            builder.addDnsServer(secondaryDns);
+            // শুধু DNS সার্ভারের ট্রাফিক VPN টানেলে নেওয়া হচ্ছে যাতে ইন্টারনেট স্লো না হয়
+            builder.addRoute(primaryDns, 32);
+            builder.addRoute(secondaryDns, 32);
 
             vpnInterface = builder.establish();
             if (vpnInterface == null) return;
 
-            running = true;
-            FileInputStream in = new FileInputStream(vpnInterface.getFileDescriptor());
-            FileOutputStream out = new FileOutputStream(vpnInterface.getFileDescriptor());
-            ByteBuffer packet = ByteBuffer.allocate(32767);
+            isRunning = true;
+            vpnThread = new Thread(() -> runDnsForwarder(primaryDns));
+            vpnThread.start();
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
 
-            while (running && !Thread.interrupted()) {
-                int length = in.read(packet.array());
-                if (length > 0) {
-                    packet.limit(length);
-                    forwardDnsPacket(packet, length, out);
-                    packet.clear();
+    private void runDnsForwarder(String targetDnsIp) {
+        FileInputStream in = new FileInputStream(vpnInterface.getFileDescriptor());
+        FileOutputStream out = new FileOutputStream(vpnInterface.getFileDescriptor());
+        byte[] packet = new byte[32767];
+
+        try (DatagramSocket socket = new DatagramSocket()) {
+            protect(socket); // VPN লুপ এড়াতে সকেট প্রোটেক্ট করা জরুরি
+            socket.setSoTimeout(3000);
+            InetAddress upstreamDns = InetAddress.getByName(targetDnsIp);
+
+            while (isRunning) {
+                int length = in.read(packet);
+                if (length <= 0) continue;
+
+                // IPv4 (version 4) এবং UDP (protocol 17) প্যাকেট ফিল্টার করা
+                int ipVersion = (packet[0] >> 4) & 0xF;
+                int ipHeaderLen = (packet[0] & 0xF) * 4;
+                int protocol = packet[9] & 0xFF;
+
+                if (ipVersion == 4 && protocol == 17 && length >= ipHeaderLen + 8) {
+                    int destPort = ((packet[ipHeaderLen + 2] & 0xFF) << 8) | (packet[ipHeaderLen + 3] & 0xFF);
+                    if (destPort == 53) {
+                        int udpPayloadOffset = ipHeaderLen + 8;
+                        int dnsQueryLen = length - udpPayloadOffset;
+                        if (dnsQueryLen <= 0) continue;
+
+                        byte[] dnsQuery = new byte[dnsQueryLen];
+                        System.arraycopy(packet, udpPayloadOffset, dnsQuery, 0, dnsQueryLen);
+
+                        DatagramPacket outPacket = new DatagramPacket(dnsQuery, dnsQueryLen, upstreamDns, 53);
+                        socket.send(outPacket);
+
+                        byte[] respBuf = new byte[4096];
+                        DatagramPacket inPacket = new DatagramPacket(respBuf, respBuf.length);
+                        socket.receive(inPacket);
+
+                        byte[] ipResponse = buildUdpIpPacket(packet, ipHeaderLen, inPacket.getData(), inPacket.getLength());
+                        synchronized (out) {
+                            out.write(ipResponse);
+                        }
+                    }
                 }
             }
         } catch (Exception e) {
-            e.printStackTrace();
-        } finally {
-            stopVpn();
+            if (isRunning) e.printStackTrace();
         }
     }
 
-    private void forwardDnsPacket(ByteBuffer packet, int length, FileOutputStream out) {
-        try {
-            byte[] data = packet.array();
-            int ihl = (data[0] & 0x0F) * 4;
-            int protocol = data[9] & 0xFF;
-            if (protocol != 17 || length < ihl + 8) return; // UDP only
+    private byte[] buildUdpIpPacket(byte[] reqPacket, int reqIpHeaderLen, byte[] dnsResp, int dnsRespLen) {
+        int udpLen = 8 + dnsRespLen;
+        int totalLen = 20 + udpLen;
+        ByteBuffer buf = ByteBuffer.allocate(totalLen);
 
-            int destPort = ((data[ihl + 2] & 0xFF) << 8) | (data[ihl + 3] & 0xFF);
-            if (destPort != 53) return; // DNS port 53
+        // IPv4 Header তৈরি (Source ও Destination IP অদলবদল করে)
+        buf.put((byte) 0x45);
+        buf.put((byte) 0x00);
+        buf.putShort((short) totalLen);
+        buf.putShort((short) 0);
+        buf.putShort((short) 0x4000);
+        buf.put((byte) 64);
+        buf.put((byte) 17); // UDP
+        buf.putShort((short) 0); // Checksum placeholder
+        buf.put(reqPacket, 16, 4); // Original Dest IP -> New Src IP
+        buf.put(reqPacket, 12, 4); // Original Src IP -> New Dest IP
 
-            int udpLen = ((data[ihl + 4] & 0xFF) << 8) | (data[ihl + 5] & 0xFF);
-            int payloadLen = udpLen - 8;
-            if (payloadLen <= 0) return;
-
-            byte[] dnsQuery = new byte[payloadLen];
-            System.arraycopy(data, ihl + 8, dnsQuery, 0, payloadLen);
-
-            DatagramSocket socket = new DatagramSocket();
-            protect(socket);
-            socket.setSoTimeout(3000);
-
-            InetAddress dnsAddr = InetAddress.getByName(primaryDns);
-            DatagramPacket outPacket = new DatagramPacket(dnsQuery, dnsQuery.length, dnsAddr, 53);
-            socket.send(outPacket);
-
-            byte[] respBuf = new byte[1024];
-            DatagramPacket inPacket = new DatagramPacket(respBuf, respBuf.length);
-            socket.receive(inPacket);
-            socket.close();
-
-            int respLen = inPacket.getLength();
-            int totalLen = ihl + 8 + respLen;
-            byte[] respIp = new byte[totalLen];
-
-            // Swap IPv4 src & dst
-            System.arraycopy(data, 0, respIp, 0, ihl);
-            respIp[2] = (byte) ((totalLen >> 8) & 0xFF);
-            respIp[3] = (byte) (totalLen & 0xFF);
-            System.arraycopy(data, 16, respIp, 12, 4);
-            System.arraycopy(data, 12, respIp, 16, 4);
-            respIp[10] = 0; respIp[11] = 0;
-            int ipSum = checksum(respIp, 0, ihl);
-            respIp[10] = (byte) ((ipSum >> 8) & 0xFF);
-            respIp[11] = (byte) (ipSum & 0xFF);
-
-            // Swap UDP src & dst ports
-            respIp[ihl] = data[ihl + 2];
-            respIp[ihl + 1] = data[ihl + 3];
-            respIp[ihl + 2] = data[ihl];
-            respIp[ihl + 3] = data[ihl + 1];
-            int newUdpLen = 8 + respLen;
-            respIp[ihl + 4] = (byte) ((newUdpLen >> 8) & 0xFF);
-            respIp[ihl + 5] = (byte) (newUdpLen & 0xFF);
-            respIp[ihl + 6] = 0; respIp[ihl + 7] = 0;
-
-            System.arraycopy(respBuf, 0, respIp, ihl + 8, respLen);
-            out.write(respIp, 0, totalLen);
-        } catch (Exception ignored) {}
-    }
-
-    private int checksum(byte[] buf, int offset, int len) {
+        // IP Header Checksum গণনা
+        byte[] arr = buf.array();
         int sum = 0;
-        for (int i = offset; i < offset + len; i += 2) {
-            int word = ((buf[i] & 0xFF) << 8) | ((i + 1 < offset + len) ? (buf[i + 1] & 0xFF) : 0);
-            sum += word;
-            if ((sum & 0xFFFF0000) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        for (int i = 0; i < 20; i += 2) {
+            sum += ((arr[i] & 0xFF) << 8) | (arr[i + 1] & 0xFF);
         }
-        return ~sum & 0xFFFF;
+        while ((sum >> 16) > 0) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        short checksum = (short) ~sum;
+        buf.putShort(10, checksum);
+
+        // UDP Header তৈরি (Source Port 53, Destination Port = Client Port)
+        buf.put(reqPacket, reqIpHeaderLen + 2, 2); // Src Port (53)
+        buf.put(reqPacket, reqIpHeaderLen, 2);     // Dest Port
+        buf.putShort((short) udpLen);
+        buf.putShort((short) 0); // UDP Checksum (IPv4-এ 0 বৈধ)
+        buf.put(dnsResp, 0, dnsRespLen);
+
+        return buf.array();
     }
 
     private void stopVpn() {
-        running = false;
+        isRunning = false;
         try {
             if (vpnInterface != null) {
                 vpnInterface.close();
                 vpnInterface = null;
             }
         } catch (Exception ignored) {}
-        stopSelf();
     }
 
     @Override
